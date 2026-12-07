@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -246,9 +247,9 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 	mux := http.NewServeMux()
 
 	// Teams
-	mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
-			"teams": []map[string]any{
+			"fleets": []map[string]any{
 				{
 					"id":   teamID,
 					"name": "Test Alpha",
@@ -292,7 +293,10 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 	})
 
 	// Policies for team
-	mux.HandleFunc(fmt.Sprintf("/api/v1/fleet/teams/%d/policies", teamID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("fleet_id"); got != strconv.Itoa(teamID) {
+			t.Errorf("policies fleet_id: got %q, want %d", got, teamID)
+		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"policies": []map[string]any{
 				{
@@ -312,9 +316,9 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 	})
 
 	// Queries for team
-	mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
-			"queries": []map[string]any{
+			"reports": []map[string]any{
 				{
 					"id":       10,
 					"name":     "System Hardware Information",
@@ -337,23 +341,19 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 
 	// Software titles for team (available_for_install)
 	mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
-		fmaID100 := uint(100)
-		fmaID101 := uint(101)
 		json.NewEncoder(w).Encode(map[string]any{
-			"software_titles": []api.SoftwareTitle{
+			"software_titles": []map[string]any{
 				{
-					ID: 1001, Name: "7-Zip", Source: "fleet_maintained",
-					SoftwarePackage: &api.SoftwareTitlePackageMeta{
-						Name: "7-Zip", Platform: "windows",
-						FleetMaintainedAppID: &fmaID100,
-					},
+					"id": 1001, "name": "7-Zip", "source": "fleet_maintained",
+					"packages": []map[string]any{{
+						"name": "7-Zip", "platform": "windows", "fleet_maintained_app_id": 100,
+					}},
 				},
 				{
-					ID: 1002, Name: "Adobe Acrobat Reader", Source: "fleet_maintained",
-					SoftwarePackage: &api.SoftwareTitlePackageMeta{
-						Name: "Adobe Acrobat Reader", Platform: "windows",
-						FleetMaintainedAppID: &fmaID101,
-					},
+					"id": 1002, "name": "Adobe Acrobat Reader", "source": "fleet_maintained",
+					"packages": []map[string]any{{
+						"name": "Adobe Acrobat Reader", "platform": "windows", "fleet_maintained_app_id": 101,
+					}},
 				},
 			},
 			"meta": map[string]any{"has_next_results": false},
@@ -366,11 +366,11 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 			"software_title": map[string]any{
 				"id":   1001,
 				"name": "7-Zip",
-				"software_package": map[string]any{
+				"packages": []map[string]any{{
 					"install_script":   "# Default 7-Zip install",
 					"uninstall_script": "# Uninstall 7-Zip",
 					"platform":         "windows",
-				},
+				}},
 			},
 		})
 	})
@@ -379,11 +379,11 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 			"software_title": map[string]any{
 				"id":   1002,
 				"name": "Adobe Acrobat Reader",
-				"software_package": map[string]any{
+				"packages": []map[string]any{{
 					"install_script":   "# Install Acrobat",
 					"uninstall_script": "# Default Acrobat uninstall",
 					"platform":         "windows",
-				},
+				}},
 			},
 		})
 	})
@@ -401,8 +401,8 @@ func mockFleetAPI(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/api/v1/fleet/scripts", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"scripts": []map[string]any{
-				{"id": 201, "name": "enable-fleet-desktop.ps1", "team_id": teamID},
-				{"id": 202, "name": "sro_linux_eap_tls.sh", "team_id": teamID},
+				{"id": 201, "name": "enable-fleet-desktop.ps1", "fleet_id": teamID},
+				{"id": 202, "name": "sro_linux_eap_tls.sh", "fleet_id": teamID},
 			},
 			"meta": map[string]any{"has_next_results": false},
 		})

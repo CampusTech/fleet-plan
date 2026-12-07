@@ -235,7 +235,7 @@ func diffNoTeam(result *DiffResult, current *api.NoTeam, globalMDM map[string]an
 	}
 
 	// The no-team file's controls are Fleet's global MDM settings.
-	result.Config, result.SkippedConfigSections = diffControls(globalMDM, proposed.Controls, nil)
+	result.Config, result.SkippedConfigSections = diffControls(globalMDM, proposed.Controls)
 
 	// Fleet reports configured software only through the teams list, which
 	// excludes this bucket, so there is nothing to compare against. Say so
@@ -272,7 +272,7 @@ func diffNoTeam(result *DiffResult, current *api.NoTeam, globalMDM map[string]an
 			result.Policies = markDrift(result.Policies, base.Policies)
 			result.Profiles = markDrift(result.Profiles, base.Profiles)
 			result.Scripts = markDrift(result.Scripts, base.Scripts)
-			baseConfig, _ := diffControls(globalMDM, baseTeam.Controls, nil)
+			baseConfig, _ := diffControls(globalMDM, baseTeam.Controls)
 			result.Config = markConfigDrift(result.Config, baseConfig)
 			vlog(cfg.verbose, "[%s] after baseline drift marking: policies=%s profiles=%s scripts=%s",
 				proposed.Name, rdSummary(result.Policies), rdSummary(result.Profiles), rdSummary(result.Scripts))
@@ -2110,35 +2110,10 @@ var controlsDiffedElsewhere = map[string]bool{
 	"android_settings": true,
 }
 
-// teamMacOSSetupKeys maps setup_experience sub-keys to the legacy names a
-// team's mdm.macos_setup still uses. Global config reports setup_experience
-// under its modern names, so only teams need this.
-var teamMacOSSetupKeys = map[string]string{
-	"apple_setup_assistant":                "macos_setup_assistant",
-	"apple_enable_release_device_manually": "enable_release_device_manually",
-	"macos_script":                         "script",
-	"macos_bootstrap_package":              "bootstrap_package",
-	"macos_manual_agent_install":           "manual_agent_install",
-	"enable_create_local_admin_account":    "enable_managed_local_account",
-}
-
-// teamControlsAPIKey maps a team controls dot-path to where the team's mdm
-// object reports it.
-func teamControlsAPIKey(key string) string {
-	sub, ok := strings.CutPrefix(key, "setup_experience.")
-	if !ok {
-		return key
-	}
-	if legacy, ok := teamMacOSSetupKeys[sub]; ok {
-		sub = legacy
-	}
-	return "macos_setup." + sub
-}
-
 // diffControls compares a team file's controls (minus scripts and profiles)
 // with an mdm object: the team's for a real team, global config's for the
-// no-team bucket. apiKey renames keys for the team API; nil for global.
-func diffControls(mdm, controls map[string]any, apiKey func(string) string) ([]ConfigChange, []string) {
+// no-team bucket. Both report setup_experience under its modern names.
+func diffControls(mdm, controls map[string]any) ([]ConfigChange, []string) {
 	rest := settingsControls(controls)
 	if len(rest) == 0 {
 		return nil, nil
@@ -2146,7 +2121,7 @@ func diffControls(mdm, controls map[string]any, apiKey func(string) string) ([]C
 	if mdm == nil {
 		return nil, []string{"controls"}
 	}
-	return diffFlat("controls", "", rest, mdm, apiKey, true)
+	return diffFlat("controls", "", rest, mdm, nil, true)
 }
 
 // settingsControls returns controls without the keys diffed elsewhere.
@@ -2191,7 +2166,7 @@ func diffTeamConfig(current map[string]any, team parser.ParsedTeam) ([]ConfigCha
 	sort.Strings(globalOnly)
 	if len(settingsControls(controls)) > 0 {
 		if mdm, ok := current["mdm"].(map[string]any); ok {
-			c, nr := diffControls(mdm, controls, teamControlsAPIKey)
+			c, nr := diffControls(mdm, controls)
 			changes, skipped = append(changes, c...), append(skipped, nr...)
 		} else {
 			skipped = append(skipped, "controls")
