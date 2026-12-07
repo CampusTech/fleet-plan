@@ -154,3 +154,12 @@ func TestFleet5ResourceShapes(t *testing.T) {
 		t.Errorf("labels: got %+v", state.Labels)
 	}
 }
+
+func TestSoftwareTitleUnmarshalRejectsMalformedJSON(t *testing.T) {
+	for _, in := range []string{`{"id": "not-a-number"}`, `{"packages": {}}`, `[`} {
+		var s SoftwareTitle
+		if err := json.Unmarshal([]byte(in), &s); err == nil {
+			t.Errorf("json.Unmarshal(%s) = nil error, want error", in)
+		}
+	}
+}
