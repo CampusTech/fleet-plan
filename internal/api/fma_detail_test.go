@@ -27,7 +27,7 @@ func TestEnrichFleetAppScriptsFailureCause(t *testing.T) {
 		{name: "not found", status: http.StatusNotFound, body: `{}`, wantErr: true},
 		{name: "server error", status: http.StatusInternalServerError, body: `{"message":"secret-body | [x](http://evil)"}`, wantErr: true},
 		{name: "no software package", status: http.StatusOK, body: `{"software_title":{"id":1}}`, wantErr: true},
-		{name: "ok", status: http.StatusOK, body: `{"software_title":{"id":1,"software_package":{"categories":["Browsers"]}}}`},
+		{name: "ok", status: http.StatusOK, body: `{"software_title":{"id":1,"packages":[{"categories":["Browsers"]}]}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

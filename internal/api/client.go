@@ -91,6 +91,26 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, dest an
 	return err
 }
 
+// getFallback GETs newPath, and oldPath when the server has no route for
+// newPath: Fleet 4 answers a Fleet 5 path with 404, and Fleet 5 answers a
+// removed Fleet 4 path with 410. When both fail that way, the newPath error
+// is returned, so callers still see a 404 for a missing resource.
+func (c *Client) getFallback(ctx context.Context, newPath, oldPath string, query url.Values, dest any) error {
+	err := c.get(ctx, newPath, query, dest)
+	if !isMissingRoute(err) {
+		return err
+	}
+	if oldErr := c.get(ctx, oldPath, query, dest); !isMissingRoute(oldErr) {
+		return oldErr
+	}
+	return err
+}
+
+func isMissingRoute(err error) bool {
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone)
+}
+
 func (c *Client) getOnce(ctx context.Context, u, path string, dest any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -192,17 +212,17 @@ type FleetState struct {
 	Labels                 []Label
 	FleetMaintainedCatalog []FleetMaintainedApp
 	Config                 map[string]any // from GET /api/v1/fleet/config
-	GlobalPolicies         []Policy       // from GET /api/v1/fleet/global/policies (teamID=0)
-	GlobalQueries          []Query        // from GET /api/v1/fleet/queries (teamID=0)
+	GlobalPolicies         []Policy       // from GET /api/v1/fleet/policies (no fleet_id)
+	GlobalQueries          []Query        // from GET /api/v1/fleet/reports (no fleet_id)
 	NoTeam                 *NoTeam        // "hosts on no team" bucket, when requested
 }
 
 // NoTeam holds the current state of Fleet's "hosts on no team" bucket, which
-// the /teams endpoint does not return. Its resources live behind team_id=0.
+// the /fleets endpoint does not return. Its resources live behind fleet_id=0.
 //
 // Queries are absent by design: Fleet scopes queries to a real team or to the
 // global scope, so a no-team file cannot define them. Managed software is
-// absent too — Fleet only reports configured packages through the teams list,
+// absent too — Fleet only reports configured packages through the fleets list,
 // which excludes this bucket.
 type NoTeam struct {
 	Policies []Policy
@@ -217,15 +237,15 @@ type NoTeam struct {
 // FetchOptions selects the optional scopes FetchAll retrieves. Both cost extra
 // round trips, so callers ask for them only when the repo defines them.
 type FetchOptions struct {
-	// Global fetches /config, /global/policies, and global queries.
+	// Global fetches /config, global policies, and global queries.
 	Global bool
-	// NoTeam fetches the "hosts on no team" bucket (team_id=0).
+	// NoTeam fetches the "hosts on no team" bucket (fleet_id=0).
 	NoTeam bool
 }
 
 // Team represents a Fleet team with its associated resources.
 // Policies/queries/profiles are fetched via separate endpoints.
-// Managed software definitions come directly from /teams[].software.
+// Managed software definitions come directly from /fleets[].software.
 type Team struct {
 	ID                  uint         `json:"id"`
 	Name                string       `json:"name"`
@@ -263,7 +283,7 @@ func (t *Team) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// TeamSoftware mirrors /api/v1/fleet/teams[].software for managed software
+// TeamSoftware mirrors /api/v1/fleet/fleets[].software for managed software
 // definitions configured in Fleet/GitOps.
 type TeamSoftware struct {
 	Packages        []TeamSoftwarePackage `json:"packages"`
@@ -388,6 +408,30 @@ type SoftwareTitle struct {
 	SoftwarePackage *SoftwareTitlePackageMeta `json:"software_package"`
 }
 
+// UnmarshalJSON fills SoftwarePackage and AppStoreApp from the packages and
+// app_store_apps arrays when the singular objects are absent. Fleet 5 lists
+// send only the arrays; Fleet 4.96 lists send the singular objects (its
+// packages entries lack fleet_maintained_app_id, and it has no app_store_apps).
+func (s *SoftwareTitle) UnmarshalJSON(b []byte) error {
+	type plain SoftwareTitle
+	var raw struct {
+		plain
+		Packages     []SoftwareTitlePackageMeta `json:"packages"`
+		AppStoreApps []SoftwareTitleAppStore    `json:"app_store_apps"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*s = SoftwareTitle(raw.plain)
+	if s.SoftwarePackage == nil && len(raw.Packages) > 0 {
+		s.SoftwarePackage = &raw.Packages[0]
+	}
+	if s.AppStoreApp == nil && len(raw.AppStoreApps) > 0 {
+		s.AppStoreApp = &raw.AppStoreApps[0]
+	}
+	return nil
+}
+
 // SoftwareTitleAppStore contains app-store-specific metadata for a title.
 type SoftwareTitleAppStore struct {
 	AppStoreID  string `json:"app_store_id"`
@@ -405,11 +449,12 @@ type SoftwareTitlePackageMeta struct {
 }
 
 // SoftwareTitleDetail is the full response from GET /api/v1/fleet/software/titles/:id.
-// It includes script content not available in the list endpoint.
+// It includes script content not available in the list endpoint. Packages
+// replaces Fleet 4's software_package (its first entry), which Fleet 5 drops.
 type SoftwareTitleDetail struct {
-	ID              uint                        `json:"id"`
-	Name            string                      `json:"name"`
-	SoftwarePackage *SoftwareTitleDetailPackage `json:"software_package"`
+	ID       uint                         `json:"id"`
+	Name     string                       `json:"name"`
+	Packages []SoftwareTitleDetailPackage `json:"packages"`
 }
 
 // SoftwareTitleDetailPackage contains the full package metadata including scripts.
@@ -434,7 +479,7 @@ type Label struct {
 	HostCount           uint   `json:"host_count"`
 	LabelMembershipType string `json:"label_membership_type"` // "dynamic", "manual", "host_vitals"
 	LabelType           string `json:"label_type"`            // "regular" or "builtin"
-	TeamID              *uint  `json:"team_id"`               // nil for global labels
+	TeamID              *uint  `json:"fleet_id"`              // nil for global labels
 }
 
 // Profile represents an MDM configuration profile.
@@ -477,14 +522,14 @@ func (p *Profile) UnmarshalJSON(b []byte) error {
 type Script struct {
 	ID      uint   `json:"id"`
 	Name    string `json:"name"`
-	TeamID  uint   `json:"team_id"`
+	TeamID  uint   `json:"fleet_id"`
 	Content string `json:"-"` // populated by GetScriptContent
 }
 
 // ---------- API response wrappers ----------
 
 type teamsResponse struct {
-	Teams []Team `json:"teams"`
+	Teams []Team `json:"fleets"`
 }
 
 type policiesResponse struct {
@@ -492,7 +537,7 @@ type policiesResponse struct {
 }
 
 type queriesResponse struct {
-	Queries []Query `json:"queries"`
+	Queries []Query `json:"reports"`
 }
 
 type softwareResponse struct {
@@ -608,7 +653,7 @@ func (c *Client) AddMovedConfig(ctx context.Context, cfg map[string]any) error {
 	return nil
 }
 
-// GetTeams fetches all teams with pagination.
+// GetTeams fetches all teams (Fleet 5 "fleets") with pagination.
 func (c *Client) GetTeams(ctx context.Context) ([]Team, error) {
 	var all []Team
 	page := 0
@@ -618,7 +663,7 @@ func (c *Client) GetTeams(ctx context.Context) ([]Team, error) {
 			"page":     {strconv.Itoa(page)},
 		}
 		var resp teamsResponse
-		if err := c.get(ctx, "/api/v1/fleet/teams", q, &resp); err != nil {
+		if err := c.get(ctx, "/api/v1/fleet/fleets", q, &resp); err != nil {
 			return nil, fmt.Errorf("fetching teams: %w", err)
 		}
 		all = append(all, resp.Teams...)
@@ -635,39 +680,36 @@ func (c *Client) GetTeams(ctx context.Context) ([]Team, error) {
 
 // GetPolicies fetches policies for a team (0 = global) with pagination.
 func (c *Client) GetPolicies(ctx context.Context, teamID uint) ([]Policy, error) {
-	apiPath := "/api/v1/fleet/global/policies"
+	q := url.Values{}
+	oldPath := "/api/v1/fleet/global/policies"
 	if teamID > 0 {
-		apiPath = fmt.Sprintf("/api/v1/fleet/teams/%d/policies", teamID)
+		q.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
+		oldPath = fmt.Sprintf("/api/v1/fleet/fleets/%d/policies", teamID)
 	}
-	var all []Policy
-	page := 0
-	for {
-		q := url.Values{
-			"per_page": {"250"},
-			"page":     {strconv.Itoa(page)},
-		}
-		var resp policiesResponse
-		if err := c.get(ctx, apiPath, q, &resp); err != nil {
-			return nil, fmt.Errorf("fetching policies (team %d): %w", teamID, err)
-		}
-		all = append(all, resp.Policies...)
-		if len(resp.Policies) < 250 {
-			break
-		}
-		page++
-		if page > 100 { // safety: max 25k policies
-			break
-		}
+	all, err := c.listPolicies(ctx, q, oldPath)
+	if err != nil {
+		return nil, fmt.Errorf("fetching policies (team %d): %w", teamID, err)
 	}
 	return all, nil
 }
 
 // GetNoTeamPolicies fetches the policies that belong to Fleet's "hosts on no
-// team" bucket. This is a different endpoint from GetPolicies(0), which
-// returns global policies. The response also carries inherited_policies (the
-// global ones, which apply to no-team hosts as well); those are deliberately
-// ignored, since a no-team YAML file does not own them.
+// team" bucket (Fleet 5 "Unassigned", fleet_id=0). This is a different set
+// from GetPolicies(0), which returns global policies. Fleet 4 also returns
+// inherited_policies (the global ones, which apply to no-team hosts as well);
+// those are deliberately ignored, since a no-team YAML file does not own them.
 func (c *Client) GetNoTeamPolicies(ctx context.Context) ([]Policy, error) {
+	all, err := c.listPolicies(ctx, url.Values{"fleet_id": {"0"}}, "/api/v1/fleet/fleets/0/policies")
+	if err != nil {
+		return nil, fmt.Errorf("fetching no-team policies: %w", err)
+	}
+	return all, nil
+}
+
+// listPolicies pages through Fleet 5's GET /policies, whose fleet_id
+// parameter picks the scope, falling back to oldPath on Fleet 4, which serves
+// /policies only under /api/2022-04 and keeps a path per scope under /api/v1.
+func (c *Client) listPolicies(ctx context.Context, scope url.Values, oldPath string) ([]Policy, error) {
 	var all []Policy
 	page := 0
 	for {
@@ -675,9 +717,12 @@ func (c *Client) GetNoTeamPolicies(ctx context.Context) ([]Policy, error) {
 			"per_page": {"250"},
 			"page":     {strconv.Itoa(page)},
 		}
+		for k, v := range scope {
+			q[k] = v
+		}
 		var resp policiesResponse
-		if err := c.get(ctx, "/api/v1/fleet/teams/0/policies", q, &resp); err != nil {
-			return nil, fmt.Errorf("fetching no-team policies: %w", err)
+		if err := c.getFallback(ctx, "/api/v1/fleet/policies", oldPath, q, &resp); err != nil {
+			return nil, err
 		}
 		all = append(all, resp.Policies...)
 		if len(resp.Policies) < 250 {
@@ -691,7 +736,8 @@ func (c *Client) GetNoTeamPolicies(ctx context.Context) ([]Policy, error) {
 	return all, nil
 }
 
-// GetQueries fetches queries, optionally filtered by team, with pagination.
+// GetQueries fetches queries (Fleet 5 "reports"), optionally filtered by
+// team, with pagination.
 func (c *Client) GetQueries(ctx context.Context, teamID uint) ([]Query, error) {
 	var all []Query
 	page := 0
@@ -701,10 +747,10 @@ func (c *Client) GetQueries(ctx context.Context, teamID uint) ([]Query, error) {
 			"page":     {strconv.Itoa(page)},
 		}
 		if teamID > 0 {
-			q.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+			q.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 		}
 		var resp queriesResponse
-		if err := c.get(ctx, "/api/v1/fleet/queries", q, &resp); err != nil {
+		if err := c.get(ctx, "/api/v1/fleet/reports", q, &resp); err != nil {
 			return nil, fmt.Errorf("fetching queries (team %d): %w", teamID, err)
 		}
 		all = append(all, resp.Queries...)
@@ -720,7 +766,7 @@ func (c *Client) GetQueries(ctx context.Context, teamID uint) ([]Query, error) {
 }
 
 // GetSoftware fetches managed (available_for_install) software titles for a
-// team. team_id is always sent; see GetProfiles for why teamID 0 must not be
+// team. fleet_id is always sent; see GetProfiles for why teamID 0 must not be
 // omitted.
 // Uses available_for_install=true to exclude detected-only titles (OS packages,
 // browser extensions, etc.) and only return software deployed via Fleet/GitOps.
@@ -734,7 +780,7 @@ func (c *Client) GetSoftware(ctx context.Context, teamID uint) ([]SoftwareTitle,
 			"page":                  {strconv.Itoa(page)},
 			"available_for_install": {"true"},
 		}
-		q.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+		q.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 		var resp softwareResponse
 		if err := c.get(ctx, "/api/v1/fleet/software/titles", q, &resp); err != nil {
 			return nil, fmt.Errorf("fetching software (team %d): %w", teamID, err)
@@ -757,7 +803,7 @@ func (c *Client) GetSoftwareTitleDetail(ctx context.Context, titleID, teamID uin
 	apiPath := fmt.Sprintf("/api/v1/fleet/software/titles/%d", titleID)
 	q := url.Values{}
 	if teamID > 0 {
-		q.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+		q.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 	}
 	var resp struct {
 		SoftwareTitle SoftwareTitleDetail `json:"software_title"`
@@ -802,7 +848,7 @@ func (c *Client) EnrichFleetAppScripts(ctx context.Context, apps []TeamFleetApp)
 		idx := i
 		g.Go(func() error {
 			detail, err := c.GetSoftwareTitleDetail(gctx, apps[idx].TitleID, apps[idx].TeamID)
-			if err == nil && detail.SoftwarePackage == nil {
+			if err == nil && len(detail.Packages) == 0 {
 				err = errNoSoftwarePackage
 			}
 			if err != nil {
@@ -816,15 +862,16 @@ func (c *Client) EnrichFleetAppScripts(ctx context.Context, apps []TeamFleetApp)
 				apps[idx].DetailError = detailFailureReason(apps[idx].TitleID, err)
 				return nil
 			}
-			apps[idx].InstallScript = strings.TrimSpace(detail.SoftwarePackage.InstallScript)
-			apps[idx].UninstallScript = strings.TrimSpace(detail.SoftwarePackage.UninstallScript)
-			apps[idx].PreInstallQuery = strings.TrimSpace(detail.SoftwarePackage.PreInstallQuery)
-			apps[idx].PostInstallScript = strings.TrimSpace(detail.SoftwarePackage.PostInstallScript)
-			// GET /teams returns fleet_maintained_apps: [] for GitOps-managed
+			pkg := detail.Packages[0]
+			apps[idx].InstallScript = strings.TrimSpace(pkg.InstallScript)
+			apps[idx].UninstallScript = strings.TrimSpace(pkg.UninstallScript)
+			apps[idx].PreInstallQuery = strings.TrimSpace(pkg.PreInstallQuery)
+			apps[idx].PostInstallScript = strings.TrimSpace(pkg.PostInstallScript)
+			// GET /fleets returns fleet_maintained_apps: [] for GitOps-managed
 			// teams, so this endpoint is the only place the live categories
 			// appear. Without them every app diffs as "categories: [] -> [X]"
 			// on every run.
-			apps[idx].Categories = detail.SoftwarePackage.Categories
+			apps[idx].Categories = pkg.Categories
 			return nil
 		})
 	}
@@ -884,7 +931,7 @@ func (c *Client) GetLabels(ctx context.Context) ([]Label, error) {
 	return all, nil
 }
 
-// GetProfiles fetches MDM profiles for a team with pagination. team_id is
+// GetProfiles fetches MDM profiles for a team with pagination. fleet_id is
 // always sent: Fleet reads teamID 0 as the "hosts on no team" bucket, whereas
 // omitting the parameter returns every team's profiles.
 func (c *Client) GetProfiles(ctx context.Context, teamID uint) ([]Profile, error) {
@@ -895,7 +942,7 @@ func (c *Client) GetProfiles(ctx context.Context, teamID uint) ([]Profile, error
 			"per_page": {"250"},
 			"page":     {strconv.Itoa(page)},
 		}
-		q.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+		q.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 		var resp profilesResponse
 		if err := c.get(ctx, "/api/v1/fleet/configuration_profiles", q, &resp); err != nil {
 			return nil, fmt.Errorf("fetching profiles (team %d): %w", teamID, err)
@@ -980,7 +1027,7 @@ func (c *Client) EnrichProfileContents(ctx context.Context, profiles []Profile) 
 	_ = g.Wait()
 }
 
-// GetScripts fetches scripts for a team with pagination. team_id is always
+// GetScripts fetches scripts for a team with pagination. fleet_id is always
 // sent; see GetProfiles for why teamID 0 must not be omitted.
 func (c *Client) GetScripts(ctx context.Context, teamID uint) ([]Script, error) {
 	var all []Script
@@ -990,7 +1037,7 @@ func (c *Client) GetScripts(ctx context.Context, teamID uint) ([]Script, error) 
 			"per_page": {"250"},
 			"page":     {strconv.Itoa(page)},
 		}
-		q.Set("team_id", strconv.FormatUint(uint64(teamID), 10))
+		q.Set("fleet_id", strconv.FormatUint(uint64(teamID), 10))
 		var resp scriptsResponse
 		if err := c.get(ctx, "/api/v1/fleet/scripts", q, &resp); err != nil {
 			return nil, fmt.Errorf("fetching scripts (team %d): %w", teamID, err)

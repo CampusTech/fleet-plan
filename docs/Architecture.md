@@ -89,12 +89,12 @@ Walks `teams/*.yml`, resolves `path:` references, produces `ParsedRepo`. Also pa
 
 Compares `FleetState` (API) vs `ParsedRepo` (YAML). Produces `[]DiffResult` per team + a `(global)` result when `default.yml` is present.
 
-Fleet's "hosts on no team" bucket is absent from `GET /teams`, so it is fetched separately (`team_id=0`) and diffed like any other team for policies, profiles, and scripts, baseline drift flagging included. Software and queries are reported as skipped there: Fleet exposes configured software only through the teams list, and scopes queries to a real team or the global scope. When the bucket was not fetched, the diff falls back to summarizing what the repo configures for it.
+Fleet's "hosts on no team" bucket is absent from `GET /fleets`, so it is fetched separately (`fleet_id=0`) and diffed like any other team for policies, profiles, and scripts, baseline drift flagging included. Software and queries are reported as skipped there: Fleet exposes configured software only through the teams list, and scopes queries to a real team or the global scope. When the bucket was not fetched, the diff falls back to summarizing what the repo configures for it.
 
 | Resource | Match key | Diff fields |
 |----------|-----------|-------------|
 | Config sections (global) | dot-path key | old/new value (skips `$VAR` placeholders) |
-| Team `settings:` | dot-path key | old/new value vs the team object from `GET /teams`; `secrets:` is never diffed |
+| Team `settings:` | dot-path key | old/new value vs the team object from `GET /fleets`; `secrets:` is never diffed |
 | Team `controls:` | dot-path key | old/new value vs the team's `mdm` object (`setup_experience` vs its legacy `macos_setup` names); for the no-team file, vs global `config.mdm`. Scripts and profiles are diffed separately |
 | Team `agent_options:` | dot-path key | old/new value vs the team's `agent_options` |
 | Policies | `name` | query, description, resolution, platform, critical, labels_include_any, labels_exclude_any |

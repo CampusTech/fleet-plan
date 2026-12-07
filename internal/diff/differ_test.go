@@ -3914,7 +3914,8 @@ func TestFoldTeamsAlias(t *testing.T) {
 }
 
 // Team controls are diffed against the team's mdm object, setup_experience
-// against its legacy macos_setup spelling. Scripts and profiles stay with
+// included: Fleet 5 drops the legacy macos_setup spelling, and Fleet 4.96
+// already sends setup_experience next to it. Scripts and profiles stay with
 // their own diffs, and keys the API does not report are not guessed at.
 func TestDiffTeamControlsAndAgentOptions(t *testing.T) {
 	current := &api.FleetState{Labels: []api.Label{}, Teams: []api.Team{{
@@ -3925,10 +3926,10 @@ func TestDiffTeamControlsAndAgentOptions(t *testing.T) {
 				"enable_disk_encryption": true,
 				"macos_updates":          map[string]any{"minimum_version": "26.5", "deadline": "2026-10-13"},
 				"windows_updates":        map[string]any{"deadline_days": float64(7)},
-				"macos_setup": map[string]any{
+				"setup_experience": map[string]any{
 					"enable_end_user_authentication": true,
-					"macos_setup_assistant":          "../lib/old.dep.json",
-					"script":                         "",
+					"apple_setup_assistant":          "../lib/old.dep.json",
+					"macos_script":                   "",
 				},
 			},
 			"agent_options": map[string]any{"config": map[string]any{"options": map[string]any{"distributed_interval": float64(10)}}},
@@ -4023,8 +4024,8 @@ func TestDiffFlatLargeNumbers(t *testing.T) {
 // Review follow-ups for team controls and agent_options.
 func TestDiffControlsEmptyAPIValue(t *testing.T) {
 	mdm := map[string]any{
-		"macos_updates": map[string]any{"minimum_version": "", "deadline": ""},
-		"macos_setup":   map[string]any{"script": ""},
+		"macos_updates":    map[string]any{"minimum_version": "", "deadline": ""},
+		"setup_experience": map[string]any{"macos_script": ""},
 	}
 	controls := map[string]any{
 		// First-time OS update enforcement: Fleet reports "" until it is set.
@@ -4032,7 +4033,7 @@ func TestDiffControlsEmptyAPIValue(t *testing.T) {
 		// Fleet keeps setup scripts by name and reports "" here: not a change.
 		"setup_experience": map[string]any{"macos_script": "../lib/setup.sh"},
 	}
-	got, _ := diffControls(mdm, controls, teamControlsAPIKey)
+	got, _ := diffControls(mdm, controls)
 	if len(got) != 1 || got[0].Key != "macos_updates.minimum_version" || got[0].Old != "" || got[0].New != "27.0.1" {
 		t.Errorf("got %+v, want only macos_updates.minimum_version \"\" -> 27.0.1", got)
 	}
@@ -4210,11 +4211,11 @@ func TestIsSecretKey(t *testing.T) {
 }
 
 func TestDiffControlsWithoutMDM(t *testing.T) {
-	_, skipped := diffControls(nil, map[string]any{"enable_disk_encryption": true}, nil)
+	_, skipped := diffControls(nil, map[string]any{"enable_disk_encryption": true})
 	if !slices.Equal(skipped, []string{"controls"}) {
 		t.Errorf("skipped: got %v, want [controls]", skipped)
 	}
-	if _, skipped := diffControls(nil, map[string]any{"scripts": []any{}}, nil); skipped != nil {
+	if _, skipped := diffControls(nil, map[string]any{"scripts": []any{}}); skipped != nil {
 		t.Errorf("only scripts/profiles configured: got skipped %v, want none", skipped)
 	}
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -167,7 +168,7 @@ func TestGetTeams(t *testing.T) {
 func TestGetTeamsCapturesRawSettings(t *testing.T) {
 	// The settings blocks a team YAML configures live on the team object
 	// itself; the client keeps the raw object so they can be diffed.
-	const body = `{"teams":[{
+	const body = `{"fleets":[{
 		"id": 1,
 		"name": "Workstations",
 		"host_expiry_settings": {"host_expiry_enabled": true, "host_expiry_window": 30},
@@ -217,34 +218,120 @@ func TestTeamUnmarshalJSONNonObject(t *testing.T) {
 // ---------- GetPolicies ----------
 
 func TestGetPoliciesPathRouting(t *testing.T) {
+	// Fleet 5 serves every policy scope from GET /policies, picked by
+	// fleet_id: absent is global, 0 is Unassigned (no team).
 	tests := []struct {
-		name     string
-		teamID   uint
-		wantPath string
+		name        string
+		get         func(*Client) ([]Policy, error)
+		wantFleetID string // "" means the parameter must be absent
 	}{
-		{name: "global policies", teamID: 0, wantPath: "/api/v1/fleet/global/policies"},
-		{name: "team 1 policies", teamID: 1, wantPath: "/api/v1/fleet/teams/1/policies"},
-		{name: "team 42 policies", teamID: 42, wantPath: "/api/v1/fleet/teams/42/policies"},
+		{name: "global policies", get: func(c *Client) ([]Policy, error) { return c.GetPolicies(context.Background(), 0) }},
+		{name: "team 1 policies", get: func(c *Client) ([]Policy, error) { return c.GetPolicies(context.Background(), 1) }, wantFleetID: "1"},
+		{name: "team 42 policies", get: func(c *Client) ([]Policy, error) { return c.GetPolicies(context.Background(), 42) }, wantFleetID: "42"},
+		{name: "no-team policies", get: func(c *Client) ([]Policy, error) { return c.GetNoTeamPolicies(context.Background()) }, wantFleetID: "0"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var gotPath string
+			var gotFleetID []string
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotPath = r.URL.Path
+				gotPath, gotFleetID = r.URL.Path, r.URL.Query()["fleet_id"]
 				json.NewEncoder(w).Encode(policiesResponse{Policies: []Policy{}})
 			}))
 			defer ts.Close()
 
-			c := testClient(t, ts, "tok")
-			_, err := c.GetPolicies(context.Background(), tt.teamID)
-			if err != nil {
-				t.Fatalf("GetPolicies: %v", err)
+			if _, err := tt.get(testClient(t, ts, "tok")); err != nil {
+				t.Fatalf("get policies: %v", err)
 			}
-			if gotPath != tt.wantPath {
-				t.Errorf("path: got %q, want %q", gotPath, tt.wantPath)
+			if gotPath != "/api/v1/fleet/policies" {
+				t.Errorf("path: got %q, want /api/v1/fleet/policies", gotPath)
+			}
+			switch {
+			case tt.wantFleetID == "" && gotFleetID != nil:
+				t.Errorf("fleet_id: got %q, want none", gotFleetID)
+			case tt.wantFleetID != "" && (len(gotFleetID) != 1 || gotFleetID[0] != tt.wantFleetID):
+				t.Errorf("fleet_id: got %q, want %q", gotFleetID, tt.wantFleetID)
 			}
 		})
+	}
+}
+
+func TestGetPoliciesFleet4Fallback(t *testing.T) {
+	// Fleet 4.96 has no GET /api/v1/fleet/policies (404), so each scope
+	// falls back to its Fleet 4 path. Fleet 5 answers the old paths with
+	// 410, so a 410 on the new path must fall back too.
+	tests := []struct {
+		name     string
+		get      func(*Client) ([]Policy, error)
+		newCode  int
+		fallback string
+	}{
+		{name: "global", get: func(c *Client) ([]Policy, error) { return c.GetPolicies(context.Background(), 0) }, newCode: http.StatusNotFound, fallback: "/api/v1/fleet/global/policies"},
+		{name: "team", get: func(c *Client) ([]Policy, error) { return c.GetPolicies(context.Background(), 7) }, newCode: http.StatusNotFound, fallback: "/api/v1/fleet/fleets/7/policies"},
+		{name: "no team", get: func(c *Client) ([]Policy, error) { return c.GetNoTeamPolicies(context.Background()) }, newCode: http.StatusNotFound, fallback: "/api/v1/fleet/fleets/0/policies"},
+		{name: "gone", get: func(c *Client) ([]Policy, error) { return c.GetPolicies(context.Background(), 7) }, newCode: http.StatusGone, fallback: "/api/v1/fleet/fleets/7/policies"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/fleet/policies":
+					w.WriteHeader(tt.newCode)
+				case tt.fallback:
+					fmt.Fprint(w, `{"policies":[{"id":1,"name":"P"}]}`)
+				default:
+					t.Errorf("unexpected path %q", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer ts.Close()
+
+			policies, err := tt.get(testClient(t, ts, "tok"))
+			if err != nil {
+				t.Fatalf("get policies: %v", err)
+			}
+			if len(policies) != 1 {
+				t.Fatalf("policies: got %d, want 1", len(policies))
+			}
+		})
+	}
+}
+
+func TestGetPoliciesNoFallbackOnForbidden(t *testing.T) {
+	// A 403 is a token problem, not a missing route: it must surface as is.
+	var calls int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer ts.Close()
+
+	_, err := testClient(t, ts, "tok").GetPolicies(context.Background(), 3)
+	if !isPermissionError(err) {
+		t.Fatalf("err: got %v, want a permission error", err)
+	}
+	if calls != 1 {
+		t.Errorf("calls: got %d, want 1", calls)
+	}
+}
+
+func TestGetPoliciesBothPathsMissing(t *testing.T) {
+	// When neither path exists, the error is the Fleet 5 one, so a missing
+	// fleet still reads as a 404 to the callers that degrade on it.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/fleet/policies" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer ts.Close()
+
+	_, err := testClient(t, ts, "tok").GetNoTeamPolicies(context.Background())
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("err: got %v, want the 404 from /policies", err)
 	}
 }
 
@@ -339,9 +426,9 @@ func TestGetLabels(t *testing.T) {
 
 func TestGetQueries(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		teamID := r.URL.Query().Get("team_id")
+		teamID := r.URL.Query().Get("fleet_id")
 		if teamID != "5" {
-			t.Errorf("expected team_id=5, got %q", teamID)
+			t.Errorf("expected fleet_id=5, got %q", teamID)
 		}
 		json.NewEncoder(w).Encode(queriesResponse{
 			Queries: []Query{
@@ -383,7 +470,7 @@ func TestGetProfilesTeamID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var gotTeamID string
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotTeamID = r.URL.Query().Get("team_id")
+				gotTeamID = r.URL.Query().Get("fleet_id")
 				json.NewEncoder(w).Encode(profilesResponse{Profiles: []Profile{}})
 			}))
 			defer ts.Close()
@@ -394,7 +481,7 @@ func TestGetProfilesTeamID(t *testing.T) {
 				t.Fatalf("GetProfiles: %v", err)
 			}
 			if gotTeamID != tt.wantTeamID {
-				t.Errorf("team_id param: got %q, want %q", gotTeamID, tt.wantTeamID)
+				t.Errorf("fleet_id param: got %q, want %q", gotTeamID, tt.wantTeamID)
 			}
 		})
 	}
@@ -522,16 +609,16 @@ func TestAuthorizationHeader(t *testing.T) {
 
 func TestFetchAll(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(teamsResponse{Teams: []Team{{ID: 1, Name: "Test Team"}}})
 	})
 	mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(labelsResponse{Labels: []Label{{ID: 1, Name: "Test Label"}}})
 	})
-	mux.HandleFunc("/api/v1/fleet/teams/1/policies", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(policiesResponse{Policies: []Policy{{ID: 1, Name: "Test Policy"}}})
 	})
-	mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(queriesResponse{})
 	})
 	mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
@@ -567,7 +654,7 @@ func TestFetchAll(t *testing.T) {
 
 func TestFetchAllWithGlobal(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(teamsResponse{Teams: []Team{{ID: 1, Name: "T"}}})
 	})
 	mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, r *http.Request) {
@@ -579,13 +666,14 @@ func TestFetchAllWithGlobal(t *testing.T) {
 	mux.HandleFunc("/api/v1/fleet/config", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"org_info": map[string]any{"org_name": "Test"}})
 	})
-	mux.HandleFunc("/api/v1/fleet/global/policies", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("fleet_id") {
+			json.NewEncoder(w).Encode(policiesResponse{})
+			return
+		}
 		json.NewEncoder(w).Encode(policiesResponse{Policies: []Policy{{ID: 100, Name: "Global Policy"}}})
 	})
-	mux.HandleFunc("/api/v1/fleet/teams/1/policies", func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(policiesResponse{})
-	})
-	mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(queriesResponse{Queries: []Query{{ID: 200, Name: "Global Query"}}})
 	})
 	mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
@@ -624,19 +712,19 @@ func TestGetSoftwareTitleDetail(t *testing.T) {
 		if r.URL.Path != "/api/v1/fleet/software/titles/42" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		if r.URL.Query().Get("team_id") != "5" {
-			t.Errorf("expected team_id=5, got %q", r.URL.Query().Get("team_id"))
+		if r.URL.Query().Get("fleet_id") != "5" {
+			t.Errorf("expected fleet_id=5, got %q", r.URL.Query().Get("fleet_id"))
 		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"software_title": map[string]any{
 				"id":   42,
 				"name": "7-Zip",
-				"software_package": map[string]any{
+				"packages": []map[string]any{{
 					"install_script":   "choco install 7zip",
 					"uninstall_script": "choco uninstall 7zip",
 					"platform":         "windows",
 					"self_service":     true,
-				},
+				}},
 			},
 		})
 	}))
@@ -650,11 +738,11 @@ func TestGetSoftwareTitleDetail(t *testing.T) {
 	if detail.Name != "7-Zip" {
 		t.Errorf("name: got %q, want %q", detail.Name, "7-Zip")
 	}
-	if detail.SoftwarePackage == nil {
-		t.Fatal("expected SoftwarePackage to be populated")
+	if len(detail.Packages) != 1 {
+		t.Fatalf("packages: got %d, want 1", len(detail.Packages))
 	}
-	if detail.SoftwarePackage.InstallScript != "choco install 7zip" {
-		t.Errorf("install_script: got %q", detail.SoftwarePackage.InstallScript)
+	if detail.Packages[0].InstallScript != "choco install 7zip" {
+		t.Errorf("install_script: got %q", detail.Packages[0].InstallScript)
 	}
 }
 
@@ -675,7 +763,7 @@ func TestFetchAllSoftware403(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(teamsResponse{Teams: []Team{{ID: 1, Name: "T"}}})
 			})
 			mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, r *http.Request) {
@@ -684,10 +772,10 @@ func TestFetchAllSoftware403(t *testing.T) {
 			mux.HandleFunc("/api/v1/fleet/software/fleet_maintained_apps", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(fleetMaintainedAppsResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/teams/1/policies", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(policiesResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(queriesResponse{})
 			})
 			mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
@@ -744,7 +832,7 @@ func TestFetchAllProfiles403(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(teamsResponse{Teams: []Team{{ID: 1, Name: "T"}}})
 			})
 			mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, r *http.Request) {
@@ -753,10 +841,10 @@ func TestFetchAllProfiles403(t *testing.T) {
 			mux.HandleFunc("/api/v1/fleet/software/fleet_maintained_apps", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(fleetMaintainedAppsResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/teams/1/policies", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(policiesResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(queriesResponse{})
 			})
 			mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
@@ -976,9 +1064,9 @@ func TestGetScripts(t *testing.T) {
 					t.Errorf("unexpected path: %s", r.URL.Path)
 				}
 				if tt.teamID > 0 {
-					gotTeamID := r.URL.Query().Get("team_id")
+					gotTeamID := r.URL.Query().Get("fleet_id")
 					if gotTeamID == "" {
-						t.Error("expected team_id query param")
+						t.Error("expected fleet_id query param")
 					}
 				}
 				resp := scriptsResponse{Scripts: tt.scripts}
@@ -1050,7 +1138,7 @@ func TestFetchAllScripts403(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(teamsResponse{Teams: []Team{{ID: 1, Name: "T"}}})
 			})
 			mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, r *http.Request) {
@@ -1059,10 +1147,10 @@ func TestFetchAllScripts403(t *testing.T) {
 			mux.HandleFunc("/api/v1/fleet/software/fleet_maintained_apps", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(fleetMaintainedAppsResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/teams/1/policies", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(policiesResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(queriesResponse{})
 			})
 			mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
@@ -1123,7 +1211,7 @@ func TestFetchAllFleetMaintainedFallback(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(teamsResponse{Teams: []Team{{ID: 1, Name: "T"}}})
 			})
 			mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, r *http.Request) {
@@ -1139,10 +1227,10 @@ func TestFetchAllFleetMaintainedFallback(t *testing.T) {
 					FleetMaintainedApps: []FleetMaintainedApp{{ID: 1, Slug: "slack/darwin"}},
 				})
 			})
-			mux.HandleFunc("/api/v1/fleet/teams/1/policies", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(policiesResponse{})
 			})
-			mux.HandleFunc("/api/v1/fleet/queries", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/fleet/reports", func(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(queriesResponse{})
 			})
 			mux.HandleFunc("/api/v1/fleet/software/titles", func(w http.ResponseWriter, r *http.Request) {
@@ -1177,8 +1265,8 @@ func TestFetchAllFleetMaintainedFallback(t *testing.T) {
 // ---------- no-team bucket ----------
 
 func TestGetNoTeamPolicies(t *testing.T) {
-	// /teams/0/policies returns the bucket's own policies plus the global ones
-	// it inherits. Only the former belong to a no-team YAML file.
+	// Fleet 4 /fleets/0/policies also returns the global policies the bucket
+	// inherits as inherited_policies. Only its own belong to a no-team YAML file.
 	const body = `{
 		"policies": [{"id": 1, "name": "No-team policy", "query": "SELECT 1;"}],
 		"inherited_policies": [{"id": 99, "name": "Global policy", "query": "SELECT 2;"}]
@@ -1195,7 +1283,7 @@ func TestGetNoTeamPolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetNoTeamPolicies: %v", err)
 	}
-	if gotPath != "/api/v1/fleet/teams/0/policies" {
+	if gotPath != "/api/v1/fleet/policies" {
 		t.Errorf("path: got %q", gotPath)
 	}
 	if len(policies) != 1 || policies[0].Name != "No-team policy" {
@@ -1206,8 +1294,8 @@ func TestGetNoTeamPolicies(t *testing.T) {
 func TestFetchAllNoTeam(t *testing.T) {
 	var noTeamParams struct{ profiles, scripts string }
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"teams":[]}`)
+	mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"fleets":[]}`)
 	})
 	mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"labels":[]}`)
@@ -1215,15 +1303,15 @@ func TestFetchAllNoTeam(t *testing.T) {
 	mux.HandleFunc("/api/v1/fleet/software/fleet_maintained_apps", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"fleet_maintained_apps":[]}`)
 	})
-	mux.HandleFunc("/api/v1/fleet/teams/0/policies", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"policies":[{"id":1,"name":"No-team policy"}],"inherited_policies":[{"id":9,"name":"Global"}]}`)
 	})
 	mux.HandleFunc("/api/v1/fleet/configuration_profiles", func(w http.ResponseWriter, r *http.Request) {
-		noTeamParams.profiles = r.URL.Query().Get("team_id")
+		noTeamParams.profiles = r.URL.Query().Get("fleet_id")
 		fmt.Fprint(w, `{"profiles":[{"profile_uuid":"u1","name":"Conditional access"}]}`)
 	})
 	mux.HandleFunc("/api/v1/fleet/scripts", func(w http.ResponseWriter, r *http.Request) {
-		noTeamParams.scripts = r.URL.Query().Get("team_id")
+		noTeamParams.scripts = r.URL.Query().Get("fleet_id")
 		fmt.Fprint(w, `{"scripts":[{"id":0,"name":"uninstall.sh"}]}`)
 	})
 
@@ -1244,10 +1332,10 @@ func TestFetchAllNoTeam(t *testing.T) {
 		if len(state.NoTeam.Profiles) != 1 || len(state.NoTeam.Scripts) != 1 {
 			t.Errorf("profiles=%d scripts=%d, want 1 each", len(state.NoTeam.Profiles), len(state.NoTeam.Scripts))
 		}
-		// team_id=0 must be sent explicitly; omitting it returns every team's
+		// fleet_id=0 must be sent explicitly; omitting it returns every team's
 		// resources instead of the no-team bucket's.
 		if noTeamParams.profiles != "0" || noTeamParams.scripts != "0" {
-			t.Errorf("team_id params: profiles=%q scripts=%q, want 0 for both",
+			t.Errorf("fleet_id params: profiles=%q scripts=%q, want 0 for both",
 				noTeamParams.profiles, noTeamParams.scripts)
 		}
 	})
@@ -1267,8 +1355,8 @@ func TestFetchAllNoTeamPermissionErrors(t *testing.T) {
 	// A gitops-scoped token may be refused on some of these endpoints. That
 	// must degrade to "skipped", not fail the whole diff.
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"teams":[]}`)
+	mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"fleets":[]}`)
 	})
 	mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"labels":[]}`)
@@ -1276,7 +1364,7 @@ func TestFetchAllNoTeamPermissionErrors(t *testing.T) {
 	mux.HandleFunc("/api/v1/fleet/software/fleet_maintained_apps", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"fleet_maintained_apps":[]}`)
 	})
-	mux.HandleFunc("/api/v1/fleet/teams/0/policies", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/v1/fleet/policies", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusPaymentRequired) // Premium-only on Fleet Free
 	})
 	mux.HandleFunc("/api/v1/fleet/configuration_profiles", func(w http.ResponseWriter, _ *http.Request) {
@@ -1341,7 +1429,7 @@ func TestFetchAllNoTeamFatalErrors(t *testing.T) {
 		name     string
 		failPath string
 	}{
-		{"policies", "/api/v1/fleet/teams/0/policies"},
+		{"policies", "/api/v1/fleet/policies"},
 		{"profiles", "/api/v1/fleet/configuration_profiles"},
 		{"scripts", "/api/v1/fleet/scripts"},
 	}
@@ -1349,8 +1437,8 @@ func TestFetchAllNoTeamFatalErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v1/fleet/teams", func(w http.ResponseWriter, _ *http.Request) {
-				fmt.Fprint(w, `{"teams":[]}`)
+			mux.HandleFunc("/api/v1/fleet/fleets", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"fleets":[]}`)
 			})
 			mux.HandleFunc("/api/v1/fleet/labels", func(w http.ResponseWriter, _ *http.Request) {
 				fmt.Fprint(w, `{"labels":[]}`)
@@ -1361,7 +1449,7 @@ func TestFetchAllNoTeamFatalErrors(t *testing.T) {
 			// Every no-team endpoint succeeds except the one under test,
 			// which returns a server error rather than a 403/404.
 			ok := map[string]string{
-				"/api/v1/fleet/teams/0/policies":       `{"policies":[]}`,
+				"/api/v1/fleet/policies":               `{"policies":[]}`,
 				"/api/v1/fleet/configuration_profiles": `{"profiles":[]}`,
 				"/api/v1/fleet/scripts":                `{"scripts":[]}`,
 			}
@@ -1537,13 +1625,13 @@ func TestEnrichFleetAppScriptsPopulatesCategories(t *testing.T) {
 	// teams, so categories are only available here, on the title detail. Not
 	// reading them made every app report "categories: [] → [X]" on every run.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"software_title":{"id":308,"name":"Google Chrome","software_package":{
+		fmt.Fprint(w, `{"software_title":{"id":308,"name":"Google Chrome","packages":[{
 			"install_script":"echo install",
 			"uninstall_script":"echo uninstall",
 			"self_service":true,
 			"platform":"darwin",
 			"categories":["🌎 Browsers","🖥️ Productivity"]
-		}}}`)
+		}]}}`)
 	}))
 	defer ts.Close()
 
